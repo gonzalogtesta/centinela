@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+### Fixed
+- **The `cve` check never ran on Debian.** The safety guard read the `debsecan` script (Python), found `os.rename` on its own cache and refused it, so the check was reported as blind. The built-in `debsecan` command is now exempt from the script scan; commands from your own configuration are still guarded in full.
+
 ## 1.1.0
 
 Upgrading from 1.0: run `sudo centinela migrate` (it changes nothing without `--write`) and read "Upgrading from 1.0" in the README. The changes that can alter what you receive are marked **behaviour change**.
