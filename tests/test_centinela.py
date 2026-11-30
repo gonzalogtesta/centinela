@@ -463,6 +463,22 @@ class SystemTests(unittest.TestCase):
         self.assertIn("CVE-2099-1, CVE-2099-2", fs["libssl3"].text)
 
 
+    def test_cve_runs_although_the_debsecan_script_renames_its_cache(self):
+        # debsecan is a Python script that calls os.rename on its own cache; the safety guard must not refuse it.
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        script = os.path.join(d.name, "debsecan")
+        with open(script, "w") as fh:
+            fh.write("#!/usr/bin/python3\nimport os\nos.rename('a', 'b')\n")
+        os.chmod(script, 0o755)
+        out = "CVE-2099-1 libssl3 (remotely exploitable, high urgency)\n"
+        ctx = FakeCtx('[cve]\nsuite = "bookworm"\n', {"debsecan --suite bookworm --format summary --only-fixed": (0, out)})
+        with mock.patch.dict(os.environ, {"PATH": d.name + os.pathsep + os.environ["PATH"]}):
+            with self.assertRaises(Blocked):
+                ctx.guard(["debsecan", "--suite", "bookworm"])  # without the exemption it is refused
+            self.assertEqual([f.id for f in cve.run(ctx)], ["libssl3"])
+
+
 class DigestTests(unittest.TestCase):
     def f(self, i, level=WARN, module="m"):
         return Finding(module, i, level, "text " + i, "cmd " + i)
