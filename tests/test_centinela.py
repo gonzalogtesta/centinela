@@ -783,13 +783,13 @@ class BuildTests(unittest.TestCase):
         first = open(sums).read()
         self.assertEqual(sh(sys.executable, BUILD, "--out", self.out).returncode, 0)
         self.assertEqual(open(sums).read(), first)
-        self.assertEqual(sorted(l.split()[1] for l in first.splitlines()), ["centinela", "centinela_1.1.1_all.deb"])
+        self.assertEqual(sorted(l.split()[1] for l in first.splitlines()), ["centinela", "centinela_1.1.2_all.deb"])
         self.assertTrue(os.access(self.exe, os.X_OK))
 
     def test_deb_structure(self):
         import io
         import tarfile
-        raw = open(os.path.join(self.out, "centinela_1.1.1_all.deb"), "rb").read()
+        raw = open(os.path.join(self.out, "centinela_1.1.2_all.deb"), "rb").read()
         self.assertTrue(raw.startswith(b"!<arch>\ndebian-binary   "))
         members, pos = {}, 8
         while pos < len(raw):
@@ -826,7 +826,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("CAP_DAC_READ_SEARCH", sh(self.exe, "--print", "restricted").stdout)
         self.assertIn("(deny file-write*)", sh(self.exe, "--print", "restricted-macos").stdout)
         self.assertTrue(sh(self.exe, "--print", "restricted-user").stdout.startswith("# systemd-sysusers"))
-        self.assertIn("centinela 1.1.1", sh(self.exe, "--version").stdout)
+        self.assertIn("centinela 1.1.2", sh(self.exe, "--version").stdout)
         self.assertIn("demo critical", sh(self.exe, "--test", "--dry-run", "--config", "/dev/null").stdout)
 
 
@@ -2261,6 +2261,16 @@ COMMIT
 class RulesTests(unittest.TestCase):
     def norm_nft(self, text=NFT):
         return rules.normalize_nft(text, rules.IGNORE_CHAINS, rules.IGNORE_LINES)
+
+    def test_nft_braces_stay_balanced_and_hidden_blocks_leave_no_trace(self):
+        base = "table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n"
+        more = ("table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n"
+                "\tchain f2b-sshd {\n\t\tip saddr 1.2.3.4 counter packets 1 bytes 60 drop\n\t}\n"
+                "\tchain DOCKER {\n\t}\n\tset f2b-addr-set {\n\t\ttype ipv4_addr\n\t\telements = { 1.2.3.4 }\n\t}\n}\n")
+        out = self.norm_nft(more)
+        self.assertEqual(out.count("{"), out.count("}"))
+        # a jail starting or a Docker chain appearing is not a change to the rules
+        self.assertEqual(out, self.norm_nft(base))
 
     def test_nft_drops_counters_and_what_changes_by_itself(self):
         out = self.norm_nft()

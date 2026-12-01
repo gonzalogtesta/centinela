@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+### Fixed
+- **`fwrules` could report a change that was not one.** When it hid the chains that change by themselves (Docker, fail2ban, Kubernetes), it left the closing brace of each hidden chain in the text it compares. The text then depended on how many such chains existed, so a fail2ban jail starting or stopping, or Docker adding a chain, looked like a changed firewall. The braces are now dropped with their block.
+
+If you approved your rules with 1.1.0 or 1.1.1 on a host with Docker or fail2ban, run `sudo centinela firewall diff`: it will show only these stray braces. Approve again with `sudo centinela firewall approve` once after upgrading.
+
 ## 1.1.1
 
 ### Fixed
