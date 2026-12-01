@@ -54,9 +54,9 @@ def normalize_nft(text, chains, lines):
                 out.append("  " * (len(stack) - 1) + " ".join(line.split()))
             continue
         if line == "}":
-            if stack:
-                skipping -= stack.pop()
-            if not skipping:
+            hidden = stack.pop() if stack else False
+            skipping -= hidden
+            if not skipping and not hidden:  # the closing brace of a hidden block goes with the block
                 out.append("  " * len(stack) + "}")
             continue
         if not skipping and not any(re.search(p, line) for p in lines):
