@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from centinela import cli, digest, heartbeat, migrate, modules, notify, rules, safety  # noqa: E402
 from centinela import setup  # noqa: E402
-from centinela import install, routing  # noqa: E402
+from centinela import install, routing, trust  # noqa: E402
 from centinela.testing import FakeCtx, FakeNotifier  # noqa: E402
 from centinela.checks import oom  # noqa: E402
 from centinela.checks import _docker, apt, certbot, cve, disk, docker, docker_images, expect, fwrules, load, memory, nginx, ports, restart, services, ufw, units  # noqa: E402
@@ -783,13 +783,13 @@ class BuildTests(unittest.TestCase):
         first = open(sums).read()
         self.assertEqual(sh(sys.executable, BUILD, "--out", self.out).returncode, 0)
         self.assertEqual(open(sums).read(), first)
-        self.assertEqual(sorted(l.split()[1] for l in first.splitlines()), ["centinela", "centinela_1.1.2_all.deb"])
+        self.assertEqual(sorted(l.split()[1] for l in first.splitlines()), ["centinela", "centinela_1.1.3_all.deb"])
         self.assertTrue(os.access(self.exe, os.X_OK))
 
     def test_deb_structure(self):
         import io
         import tarfile
-        raw = open(os.path.join(self.out, "centinela_1.1.2_all.deb"), "rb").read()
+        raw = open(os.path.join(self.out, "centinela_1.1.3_all.deb"), "rb").read()
         self.assertTrue(raw.startswith(b"!<arch>\ndebian-binary   "))
         members, pos = {}, 8
         while pos < len(raw):
@@ -826,7 +826,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("CAP_DAC_READ_SEARCH", sh(self.exe, "--print", "restricted").stdout)
         self.assertIn("(deny file-write*)", sh(self.exe, "--print", "restricted-macos").stdout)
         self.assertTrue(sh(self.exe, "--print", "restricted-user").stdout.startswith("# systemd-sysusers"))
-        self.assertIn("centinela 1.1.2", sh(self.exe, "--version").stdout)
+        self.assertIn("centinela 1.1.3", sh(self.exe, "--version").stdout)
         self.assertIn("demo critical", sh(self.exe, "--test", "--dry-run", "--config", "/dev/null").stdout)
 
 
@@ -2262,6 +2262,28 @@ class RulesTests(unittest.TestCase):
     def norm_nft(self, text=NFT):
         return rules.normalize_nft(text, rules.IGNORE_CHAINS, rules.IGNORE_LINES)
 
+    def test_jumps_into_hidden_chains_are_compared_without_their_order(self):
+        def table(*jails):
+            jumps = "".join("\t\ttcp dport 22 counter jump %s\n" % j for j in jails)
+            return ("table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n"
+                    + jumps + "\t\tcounter jump ufw-before-input\n\t}\n}\n")
+        base = self.norm_nft(table("f2b-a", "f2b-b", "f2b-c"))
+        # fail2ban starts its jails in parallel: another order is the same firewall
+        self.assertEqual(self.norm_nft(table("f2b-c", "f2b-a", "f2b-b")), base)
+        # a jail that did not come back, or a new one, is still a change
+        self.assertNotEqual(self.norm_nft(table("f2b-a", "f2b-b")), base)
+        self.assertNotEqual(self.norm_nft(table("f2b-a", "f2b-b", "f2b-c", "f2b-d")), base)
+        # and the rule after the run keeps its place
+        self.assertTrue(self.norm_nft(table("f2b-c", "f2b-a")).rstrip().splitlines()[-3].strip().endswith("jump ufw-before-input"))
+
+    def test_iptables_jumps_into_hidden_chains_are_compared_without_their_order(self):
+        def save(*jails):
+            rules_ = "".join("-A INPUT -p tcp --dport 22 -j %s\n" % j for j in jails)
+            return ":INPUT DROP [0:0]\n:f2b-a - [0:0]\n" + rules_ + "-A INPUT -j ufw-before-input\n"
+        norm = lambda t: rules.normalize_iptables(t, rules.IGNORE_CHAINS, rules.IGNORE_LINES)
+        self.assertEqual(norm(save("f2b-b", "f2b-a")), norm(save("f2b-a", "f2b-b")))
+        self.assertNotEqual(norm(save("f2b-a")), norm(save("f2b-a", "f2b-b")))
+
     def test_nft_braces_stay_balanced_and_hidden_blocks_leave_no_trace(self):
         base = "table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n"
         more = ("table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n"
@@ -2742,3 +2764,105 @@ class ModulePlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrustTests(unittest.TestCase):
+    WIZARD = ('[docker]\nfreeze_images = true\n[docker.images]\nredis = "7.4"\n'
+              '[services]\nknown = ["cron.service"]\nfreeze = true\n[ports]\nknown = ["tcp/22"]\nfreeze = true\n')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.conf = os.path.join(self.tmp.name, "centinela.toml")
+        os.makedirs(os.path.join(self.tmp.name, "centinela.d"))
+        open(self.conf, "w").close()
+        with open(os.path.join(self.tmp.name, "centinela.d", "10-wizard.toml"), "w") as fh:
+            fh.write(self.WIZARD)
+        self.target = os.path.join(self.tmp.name, "centinela.d", trust.DROPIN)
+
+    def call(self, *args, images=("redis:7.4", "myapp:1.2"), units=("cron.service", "nginx.service", "getty@tty1.service"),
+             listeners=(ports.Listener("tcp", 22, "any", ""), ports.Listener("tcp", 8080, "any", "x")), answer="y"):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(trust, "running_images", return_value=list(images)), \
+                mock.patch.object(trust, "running_services", return_value=list(units)), \
+                mock.patch.object(trust, "running_ports", return_value=list(listeners)), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = trust.main(list(args) + ["--config", self.conf], ask=lambda _: answer, say=print)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_diff_lists_only_what_no_list_covers(self):
+        rc, out, _ = self.call("diff")
+        self.assertEqual(rc, 1)
+        for line in ("myapp:1.2", "getty@*.service", "nginx.service", "tcp/8080"):
+            self.assertIn(line, out)
+        for covered in ("redis", "cron", "tcp/22"):
+            self.assertNotIn(covered, out)
+
+    def test_diff_is_clean_when_everything_is_covered(self):
+        rc, out, _ = self.call("diff", images=["redis:7.4"], units=["cron.service"], listeners=[ports.Listener("tcp", 22, "any", "")])
+        self.assertEqual((rc, out), (0, "Everything running is covered by your lists.\n"))
+
+    def test_approve_writes_its_own_file_and_keeps_what_was_there(self):
+        rc, out, _ = self.call("approve")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.target + ".tmp"))
+        cfg = Config.load(self.conf)  # the merged view, as the checks see it
+        self.assertEqual(docker.image_rules(cfg), {"redis": ["7.4"], "myapp": ["1.*"]})
+        self.assertEqual(sorted(cfg.list("services", "known")), ["cron.service", "getty@*.service", "nginx.service"])
+        self.assertEqual(sorted(cfg.list("ports", "known")), ["tcp/22", "tcp/8080"])
+        with open(os.path.join(self.tmp.name, "centinela.d", "10-wizard.toml")) as fh:
+            self.assertEqual(fh.read(), self.WIZARD)  # the wizard's file is never touched
+        self.assertEqual(self.call("diff")[0], 0)  # and now nothing is new
+
+    def test_approve_asks_and_a_no_writes_nothing(self):
+        rc, out, _ = self.call("approve", answer="n")
+        self.assertEqual(rc, 0)
+        self.assertIn("Nothing written.", out)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_dry_run_shows_the_file_and_writes_nothing(self):
+        rc, out, _ = self.call("approve", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("[docker.images]", out)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_approve_can_be_limited_to_one_kind(self):
+        self.call("approve", "ports", "--yes")
+        cfg = Config.load(self.conf)
+        self.assertIn("tcp/8080", cfg.list("ports", "known"))
+        self.assertEqual(cfg.list("services", "known"), ["cron.service"])
+
+    def test_add_a_new_tag_of_an_image_keeps_the_old_one(self):
+        self.assertEqual(self.call("add", "image", "redis:7.5", "--yes")[0], 0)
+        self.assertEqual(docker.image_rules(Config.load(self.conf))["redis"], ["7.4", "7.5"])
+        self.call("add", "image", "ghcr.io/me/app", "--yes")  # a bare name: any tag
+        self.assertEqual(docker.image_rules(Config.load(self.conf))["ghcr.io/me/app"], ["*"])
+
+    def test_add_monitor_makes_a_port_expected_and_a_service_watched(self):
+        self.call("add", "port", "tcp/443", "--monitor", "--yes")
+        self.call("add", "service", "nginx", "--monitor", "--yes")
+        cfg = Config.load(self.conf)
+        self.assertEqual(cfg.list("ports", "expected"), ["tcp/443"])
+        self.assertEqual(cfg.list("services", "watch"), ["nginx.service"])
+
+    def test_bad_input_is_refused_before_anything_is_written(self):
+        for kind, item in (("port", "80"), ("port", "tcp/80@lan"), ("service", "two words"), ("image", "")):
+            rc, _, err = self.call("add", kind, item, "--yes")
+            self.assertEqual(rc, 2, (kind, item))
+            self.assertIn("centinela:", err)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_a_kind_that_cannot_be_read_is_said_not_assumed_clean(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(trust, "running_images", return_value=None), \
+                mock.patch.object(trust, "running_services", return_value=[]), \
+                mock.patch.object(trust, "running_ports", return_value=[]), redirect_stdout(out), redirect_stderr(err):
+            rc = trust.main(["diff", "images", "--config", self.conf])
+        self.assertEqual(rc, 2)
+        self.assertIn("images not checked", err.getvalue())
+
+    def test_a_permission_error_gets_a_sudo_hint(self):
+        with mock.patch.object(trust, "write", side_effect=PermissionError):
+            rc, _, err = self.call("approve", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("sudo", err)

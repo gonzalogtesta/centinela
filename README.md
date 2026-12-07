@@ -510,7 +510,7 @@ sha256sum -c --ignore-missing SHA256SUMS     # on macOS: shasum -a 256 -c SHA256
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt install ./centinela_1.1.2_all.deb
+sudo apt install ./centinela_1.1.3_all.deb
 ```
 
 It installs `/usr/bin/centinela`, the systemd service and timers (not enabled automatically, because without Telegram secrets every run would fail), `/etc/centinela/centinela.toml` (a conffile: upgrades keep your edits), and the directories `/etc/centinela/centinela.d/` (drop-in config; the wizard writes `10-wizard.toml` here) and `/etc/centinela/checks.d/` (your own checks). Then follow the Quick start from the secrets step and run `sudo systemctl enable --now centinela-daily.timer centinela-weekly.timer`.
@@ -776,6 +776,20 @@ expected = ["tcp/22", "tcp/443", "tcp/6379@local"]       # "@local" = loopback o
 freeze   = true
 ```
 
+### Adding to the lists later
+
+A new container, service or listener should not mean answering the whole wizard again. `centinela trust` compares what runs now with your lists, and adds what you accept:
+
+```bash
+centinela trust diff                        # what runs now and no list covers; exit 1 if there is any
+sudo centinela trust approve                # add all of it (or name kinds: images, services, ports)
+sudo centinela trust add image redis:7.5    # one image by hand; a bare name such as ghcr.io/me/app allows any tag
+sudo centinela trust add service nginx --monitor   # must stay running, not only allowed
+sudo centinela trust add port tcp/443 --monitor    # must keep listening, not only allowed
+```
+
+It always shows what it will write and asks first (`--yes` skips the question, `--dry-run` only shows). Everything goes into one file of its own, `centinela.d/30-trusted.toml`; the wizard's `10-wizard.toml` and your own files are never touched, and the later file wins. Approved images become rules like the wizard's (`redis:7.4` becomes `redis = "7.*"`), services and ports are added as allowed (`known`) unless you pass `--monitor`. If a freeze is off for that kind, it says so, because nothing would be reported either way. Re-running `centinela setup` afterwards still works, and still reads these lists as its starting point.
+
 Limits worth knowing: these are snapshots taken when Centinela runs, so a container that starts and stops between two runs is not seen. An image shown as a bare id (its tag was moved or removed) never matches a name pattern, on purpose. The check looks at *which* image runs, not what the container can do (privileged mode, a mounted Docker socket); the `docker inspect` command in the message is the first step for that.
 
 ## Configuration reference
@@ -868,6 +882,7 @@ centinela --only disk,docker     run just these modules, ignoring enable/disable
 centinela --list-modules         show what runs on this machine
 centinela --test                 send a clearly marked demo message (with --dry-run: print it)
 centinela setup                  the wizard (see above)
+centinela trust diff|approve|add accept new images, services and ports into the trust lists (see Trust lists)
 centinela --print NAME           print a bundled file: config, service, daily-timer, weekly-timer, frequent-timer, example-tcp-port, example-file-age, example-http-status, example-command-threshold, example-package, example-package-test
 centinela --version
 ```

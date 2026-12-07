@@ -199,6 +199,9 @@ def main(argv=None):
     if argv and argv[0] == "firewall":
         from . import rules  # reads the live ruleset; `approve` saves it next to the state file
         return rules.main(argv[1:])
+    if argv and argv[0] == "trust":
+        from . import trust  # reads what runs; writes only its own drop-in file
+        return trust.main(argv[1:])
     if argv and argv[0] == "migrate":
         # reports; --write adds drop-in files
         return migrate.main(argv[1:])
