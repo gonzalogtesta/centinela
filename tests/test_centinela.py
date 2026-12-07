@@ -2262,6 +2262,28 @@ class RulesTests(unittest.TestCase):
     def norm_nft(self, text=NFT):
         return rules.normalize_nft(text, rules.IGNORE_CHAINS, rules.IGNORE_LINES)
 
+    def test_jumps_into_hidden_chains_are_compared_without_their_order(self):
+        def table(*jails):
+            jumps = "".join("\t\ttcp dport 22 counter jump %s\n" % j for j in jails)
+            return ("table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n"
+                    + jumps + "\t\tcounter jump ufw-before-input\n\t}\n}\n")
+        base = self.norm_nft(table("f2b-a", "f2b-b", "f2b-c"))
+        # fail2ban starts its jails in parallel: another order is the same firewall
+        self.assertEqual(self.norm_nft(table("f2b-c", "f2b-a", "f2b-b")), base)
+        # a jail that did not come back, or a new one, is still a change
+        self.assertNotEqual(self.norm_nft(table("f2b-a", "f2b-b")), base)
+        self.assertNotEqual(self.norm_nft(table("f2b-a", "f2b-b", "f2b-c", "f2b-d")), base)
+        # and the rule after the run keeps its place
+        self.assertTrue(self.norm_nft(table("f2b-c", "f2b-a")).rstrip().splitlines()[-3].strip().endswith("jump ufw-before-input"))
+
+    def test_iptables_jumps_into_hidden_chains_are_compared_without_their_order(self):
+        def save(*jails):
+            rules_ = "".join("-A INPUT -p tcp --dport 22 -j %s\n" % j for j in jails)
+            return ":INPUT DROP [0:0]\n:f2b-a - [0:0]\n" + rules_ + "-A INPUT -j ufw-before-input\n"
+        norm = lambda t: rules.normalize_iptables(t, rules.IGNORE_CHAINS, rules.IGNORE_LINES)
+        self.assertEqual(norm(save("f2b-b", "f2b-a")), norm(save("f2b-a", "f2b-b")))
+        self.assertNotEqual(norm(save("f2b-a")), norm(save("f2b-a", "f2b-b")))
+
     def test_nft_braces_stay_balanced_and_hidden_blocks_leave_no_trace(self):
         base = "table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n"
         more = ("table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n"

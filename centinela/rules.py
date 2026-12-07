@@ -37,6 +37,34 @@ def matches(name, patterns):
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 
+def _jump_target(line, chains):
+    """The hidden chain a rule jumps into (`... jump f2b-sshd`, `-A INPUT ... -j f2b-sshd`), else None."""
+    words = line.split()
+    for flag in ("jump", "-j", "goto", "-g"):
+        if flag in words[:-1]:
+            target = words[words.index(flag) + 1]
+            return target if matches(target, chains) else None
+    return None
+
+
+def _sorted_runs(lines, target):
+    """Sort each run of consecutive rules that jump into a hidden chain.
+
+    Their order is not stable: fail2ban starts its jails in parallel and re-adds its jumps in whatever order they
+    finish, so the same rules would read as a change after every restart. What the run contains still counts: a
+    jump that is gone (a jail that did not start) or a new one is reported."""
+    out, run = [], []
+    for line in lines + [None]:
+        if line is not None and target(line):
+            run.append(line)
+            continue
+        out.extend(sorted(run))
+        run = []
+        if line is not None:
+            out.append(line)
+    return out
+
+
 def normalize_nft(text, chains, lines):
     """`nft list ruleset` without comments, counters, timeouts and the blocks that change by themselves."""
     out, stack, skipping = [], [], 0
@@ -61,7 +89,7 @@ def normalize_nft(text, chains, lines):
             continue
         if not skipping and not any(re.search(p, line) for p in lines):
             out.append("  " * len(stack) + " ".join(line.split()))
-    return "\n".join(out)
+    return "\n".join(_sorted_runs(out, lambda line: _jump_target(line, chains)))
 
 
 def normalize_iptables(text, chains, lines):
@@ -80,7 +108,7 @@ def normalize_iptables(text, chains, lines):
             if matches(line.split()[1], chains) or any(re.search(p, line) for p in lines):
                 continue
         out.append(" ".join(line.split()))
-    return "\n".join(out)
+    return "\n".join(_sorted_runs(out, lambda line: _jump_target(line, chains)))
 
 
 def read_live(ctx):
