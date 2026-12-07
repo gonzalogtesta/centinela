@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.3
+
+### Fixed
+- **`fwrules` reported a change after every fail2ban restart.** fail2ban starts its jails in parallel and re-adds its rules in whatever order they finish, so the rules that jump into its chains came back in a different order. The check hides those chains but compared the jumps into them in order, so the same firewall read as changed. Runs of such jumps are now compared without regard to their order. A jump that is gone (a jail that did not start) or a new one is still reported.
+
+If you approved your rules with an earlier version on a host with fail2ban or Docker, `sudo centinela firewall diff` will show these jumps once more after upgrading. Review it and run `sudo centinela firewall approve` once.
+
 ## 1.1.2
 
 ### Fixed
