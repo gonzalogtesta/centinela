@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- **A trusted image tag could be silently replaced.** The `docker` check trusted an image by name and tag, but a tag is only a label: a rebuilt or retagged image carrying the same name ran without any alert. `[docker.pins]` now ties a tag to the image id you approved, and a container that runs it with a different id is reported as critical. `centinela trust add image` and `trust approve` record the pin; `trust diff` marks a changed build with `~` and `approve` never accepts it silently; `--no-pin` keeps the old tag-only behaviour. The confirmation shows the full image id, and `trust add image NAME:TAG --id sha256:...` takes the id your CI printed: it is refused, trusting nothing, if the image on the machine has another id, and pinned as given if the image has not arrived yet. Pins are opt-in, so existing configurations behave as before until you pin: to protect an image you already trust, run `sudo centinela trust add image NAME:TAG` once for it (pull it first if it is not on the machine).
+
 ## 1.1.3
 
 ### Added
