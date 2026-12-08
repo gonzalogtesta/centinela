@@ -1114,6 +1114,28 @@ class WizardTests(unittest.TestCase):
         self.assertFalse(out["ports"]["freeze"])
         self.assertIn("(10.0.0.5)", said)
 
+    def test_trusted_images_are_pinned_to_the_running_build_after_confirming(self):
+        ids = {"redis:7.4": "sha256:" + "a1" * 32, "nginx:1.27": "sha256:" + "b2" * 32}
+        with mock.patch("centinela.setup.trust.running_pins", return_value=ids):
+            out, _, said = self.run_wizard(assume_yes=True)
+            self.assertEqual(out["docker"]["pins"], ids)
+            self.assertIn(ids["redis:7.4"], said)  # the full id is shown, not a shortened one
+            self.assertIn("Centinela cannot tell", said)
+            declined, _, _ = self.run_wizard(answers={"Pin the": ["n"]})
+            self.assertNotIn("pins", declined["docker"])
+            conf = '[docker]\ntrusted_images = ["redis:*"]\nignore_images = ["nginx:*"]\nfreeze_images = true\n'
+            only, _, _ = self.run_wizard(conf, assume_yes=True)
+        self.assertEqual(only["docker"]["pins"], {"redis:7.4": ids["redis:7.4"]})  # an image you do not care about is not pinned
+
+    def test_an_existing_pin_is_never_replaced_by_the_wizard(self):
+        conf = '[docker.pins]\n"redis:7.4" = "sha256:%s"\n' % ("c3" * 32)
+        ids = {"redis:7.4": "sha256:" + "a1" * 32}
+        with mock.patch("centinela.setup.trust.running_pins", return_value=ids):
+            out, _, said = self.run_wizard(conf, assume_yes=True)
+        self.assertNotIn("redis:7.4", out["docker"].get("pins", {}))
+        self.assertIn("pinned to", said)
+        self.assertIn("trust add image redis:7.4", said)
+
     def test_rule_prompt_fixed_ranges_suffix_names_and_mistakes(self):
         answers = {"Change a rule": ["redis=fixed app=1.* nginx=1.27,1.26 nope=3 redis="]}
         out, _, said = self.run_wizard(answers=answers)
@@ -2899,6 +2921,12 @@ class ImagePinTests(unittest.TestCase):
         self.assertEqual(self.check(self.OLD, self.NEW, image="misnumeritos:v1.1.41"), [])  # no pin for that tag
         self.assertEqual(self.check(self.OLD, self.NEW, state="exited"), [])
 
+    def test_a_tag_that_now_points_at_another_images_build_is_critical(self):
+        other = "sha256:" + "d4" * 32  # the id of some other image, e.g. nginx:1.27
+        fs = self.check(self.OLD, other)
+        self.assertEqual(fs[0].level, CRIT)
+        self.assertIn(self.OLD.removeprefix("sha256:")[:12], fs[0].text)
+
     def test_not_being_able_to_look_is_said_not_assumed_fine(self):
         fs = self.check(self.OLD, self.OLD, inspect=False)
         self.assertEqual((fs[0].level, fs[0].id), (WARN, "unverified-app"))
@@ -2919,9 +2947,11 @@ class TrustPinTests(TrustTests):
     def setUp(self):
         super().setUp()
         self.ids = {"misnumeritos:v1.1.40": ImagePinTests.OLD}
+        self.by_id = {}  # image id -> its tags on this machine, for ids that exist here
 
     def call(self, *args, **kw):
         with mock.patch.object(trust, "local_image_id", side_effect=lambda ctx, ref: self.ids.get(ref)), \
+                mock.patch.object(trust, "image_tags", side_effect=lambda ctx, image_id: self.by_id.get(image_id)), \
                 mock.patch.object(trust, "running_pins", return_value={"myapp:1.2": ImagePinTests.NEW}):
             return super().call(*args, **kw)
 
@@ -2988,11 +3018,43 @@ class TrustPinTests(TrustTests):
         self.assertEqual(rc, 2)
         self.assertFalse(os.path.exists(self.target))
 
-    def test_the_id_can_be_given_before_the_image_is_pulled(self):
+    def test_an_untagged_image_with_that_id_is_accepted_and_the_user_is_told(self):
         self.ids.clear()
+        self.by_id[ImagePinTests.NEW] = []  # built or pulled by id, no tag yet
         rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW.removeprefix("sha256:").upper(), "--yes")
         self.assertEqual((rc, self.pins()), (0, {"misnumeritos:v1.1.40": [ImagePinTests.NEW]}))
-        self.assertIn("not on this machine yet", out)
+        self.assertIn("has no tag", out)
+
+    def test_an_id_that_belongs_to_another_image_is_refused_by_name(self):
+        self.ids.clear()
+        self.by_id[ImagePinTests.NEW] = ["nginx:1.27"]
+        rc, _, err = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("nginx:1.27", err)
+        self.assertIn("misnumeritos:v1.1.40", err)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_an_id_that_does_not_exist_is_refused_without_a_person_to_confirm(self):
+        self.ids.clear()
+        rc, _, err = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("no image with the id", err)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_an_id_that_does_not_exist_needs_an_explicit_yes(self):
+        self.ids.clear()
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, answer="")  # Enter = no
+        self.assertEqual(rc, 0)
+        self.assertIn("does not exist on this machine", out)
+        self.assertIn("Nothing written.", out)
+        self.assertFalse(os.path.exists(self.target))
+        self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, answer="y")
+        self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.NEW]})
+
+    def test_a_shortened_id_is_refused_with_the_reason(self):
+        rc, _, err = self.call("add", "image", "misnumeritos:v1.1.40", "--id", "a12bc3", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("64-character", err)
 
     def test_a_malformed_id_or_a_wrong_use_is_refused(self):
         for extra in (["--id", "sha256:abc"], ["--id", ImagePinTests.OLD, "--no-pin"]):

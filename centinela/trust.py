@@ -19,6 +19,7 @@ import argparse
 import fnmatch
 import os
 import sys
+import json
 import re
 import tomllib
 
@@ -63,6 +64,21 @@ def local_image_id(ctx, ref):
     except (Blocked, Skip):
         return None
     return out.strip() if rc == 0 and out.strip().startswith("sha256:") else None
+
+
+def image_tags(ctx, image_id):
+    """The tags the image with this id has on this machine ([] for an untagged one), or None when no such image is here."""
+    try:
+        rc, out, _ = ctx.run(["docker", "image", "inspect", "--format", "{{json .RepoTags}}", image_id], timeout=30)
+    except (Blocked, Skip):
+        return None
+    if rc != 0:
+        return None
+    try:
+        tags = json.loads(out.strip() or "null") or []
+    except ValueError:
+        return []
+    return [docker.image_key(t) for t in tags if t and t != "<none>:<none>"]
 
 
 def running_pins(ctx):
@@ -283,6 +299,7 @@ def main(argv, ask=input, say=print):
     ctx = Ctx(cfg)
     target = args.output or os.path.join(os.path.dirname(os.path.abspath(args.config)), "centinela.d", DROPIN)
 
+    careful = False  # an id nobody here has seen: nothing is written unless you say yes
     if args.action == "add":
         expected = None
         if args.id:
@@ -308,13 +325,27 @@ def main(argv, ask=input, say=print):
                         print("centinela: %s:%s on this machine is %s, not the %s you gave; nothing was trusted. "
                               "Pull the right image or check your CI output." % (repo, rule, local, expected), file=sys.stderr)
                         return 2
+                    if expected and not local:
+                        tags = image_tags(ctx, expected)
+                        if tags:  # the id is real, and it is another image's
+                            print("centinela: %s is the id of %s on this machine, not of %s:%s; nothing was trusted. Check "
+                                  "that you copied the id of the right build." % (expected, ", ".join(tags), repo, rule), file=sys.stderr)
+                            return 2
+                        if tags is None:
+                            if args.yes:
+                                print("centinela: no image with the id %s exists on this machine, so it cannot be checked "
+                                      "(a typo would block a good deploy); pull or build the image first, or run this "
+                                      "without --yes to pin it anyway" % expected, file=sys.stderr)
+                                return 2
+                            careful = True
+                            additions["unpinned"].append("the id %s does not exist on this machine: it was not checked. If it is "
+                                                         "wrong, the right image will be reported as changed when it is deployed" % expected)
+                        else:
+                            additions["unpinned"].append("the id %s is on this machine but has no tag" % expected)
                     image_id = expected or local
                     if image_id:
                         additions["pins"]["%s:%s" % (repo, rule)] = image_id
-                    if expected and not local:
-                        additions["unpinned"].append("%s:%s is not on this machine yet: pinned to the id you gave, "
-                                                     "so a different image will be reported" % (repo, rule))
-                    elif not image_id:
+                    if not image_id:
                         additions["unpinned"].append("%s:%s is not pinned: the image is not on this machine (pull it first, "
                                                      "or give its id with --id)" % (repo, rule))
                 else:
@@ -368,7 +399,8 @@ def main(argv, ask=input, say=print):
     if args.dry_run:
         say("\n" + text + "(dry run: nothing written)")
         return 0
-    if not args.yes and ask("Write it? [Y/n] ").strip().lower() not in ("", "y", "yes"):
+    if not args.yes and ask("Write it? [y/N] " if careful else "Write it? [Y/n] ").strip().lower() not in (
+            ("y", "yes") if careful else ("", "y", "yes")):
         say("Nothing written.")
         return 0
     try:
