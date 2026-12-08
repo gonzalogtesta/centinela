@@ -2866,3 +2866,135 @@ class TrustTests(unittest.TestCase):
             rc, _, err = self.call("approve", "--yes")
         self.assertEqual(rc, 2)
         self.assertIn("sudo", err)
+
+
+class ImagePinTests(unittest.TestCase):
+    OLD, NEW = "sha256:" + "a1" * 32, "sha256:" + "b2" * 32
+
+    def check(self, pins, running_id, image="misnumeritos:v1.1.40", state="running", inspect=True):
+        conf = '[docker.pins]\n"misnumeritos:v1.1.40" = %s\n' % json.dumps(pins)
+        cmds = {"docker inspect": (0, "/app\t%s\n" % running_id) if inspect else (1, "", "denied")}
+        c = _docker.Container("app", image, state, "Up 1 minute", "", "")
+        return docker.check_pins(FakeCtx(conf, cmds=cmds), [c])
+
+    def test_the_approved_build_is_quiet(self):
+        self.assertEqual(self.check(self.OLD, self.OLD), [])
+        self.assertEqual(self.check([self.OLD, self.NEW], self.NEW), [])  # several approved builds
+
+    def test_the_same_tag_with_other_content_is_critical(self):
+        fs = self.check(self.OLD, self.NEW)
+        self.assertEqual((fs[0].level, len(fs)), (CRIT, 1))
+        self.assertIn("not the build you approved", fs[0].text)
+        self.assertIn("b2b2b2b2b2b2", fs[0].text)
+        self.assertIn("a1a1a1a1a1a1", fs[0].text)
+        self.assertNotEqual(fs[0].id, self.check(self.OLD, "sha256:" + "c3" * 32)[0].id)  # another change alerts again
+
+    def test_a_pin_may_be_a_prefix_and_may_omit_sha256(self):
+        self.assertEqual(self.check("a1a1a1a1a1a1", self.OLD), [])
+        self.assertEqual(self.check(self.OLD.removeprefix("sha256:"), self.OLD), [])
+        self.assertEqual(self.check("a1a1", self.NEW)[0].level, CRIT)  # too short to count as a match
+
+    def test_the_tag_is_compared_in_any_spelling_and_other_images_are_left_alone(self):
+        self.assertEqual(self.check(self.OLD, self.NEW, image="docker.io/library/Misnumeritos:v1.1.40")[0].level, CRIT)
+        self.assertEqual(self.check(self.OLD, self.NEW, image="misnumeritos:v1.1.41"), [])  # no pin for that tag
+        self.assertEqual(self.check(self.OLD, self.NEW, state="exited"), [])
+
+    def test_not_being_able_to_look_is_said_not_assumed_fine(self):
+        fs = self.check(self.OLD, self.OLD, inspect=False)
+        self.assertEqual((fs[0].level, fs[0].id), (WARN, "unverified-app"))
+
+    def test_docker_files_carry_the_image_id(self):
+        conf = {"ID": "x" * 64, "Name": "/app", "State": {"Running": False, "StartedAt": "0001-01-01"},
+                "Config": {"Image": "misnumeritos:v1.1.40"}, "Image": self.OLD}
+        self.assertEqual(_docker.container_from_config(conf).image_id, self.OLD)
+        self.assertEqual(_docker.image_ids(FakeCtx(), [_docker.container_from_config(conf)]), {"app": self.OLD})
+
+    def test_no_pins_means_no_extra_command(self):
+        ctx = FakeCtx("")
+        c = _docker.Container("app", "misnumeritos:v1.1.40", "running", "Up", "", "")
+        self.assertEqual(docker.check_pins(ctx, [c]), [])  # FakeCtx would have answered 127 to any docker call
+
+
+class TrustPinTests(TrustTests):
+    def setUp(self):
+        super().setUp()
+        self.ids = {"misnumeritos:v1.1.40": ImagePinTests.OLD}
+
+    def call(self, *args, **kw):
+        with mock.patch.object(trust, "local_image_id", side_effect=lambda ctx, ref: self.ids.get(ref)), \
+                mock.patch.object(trust, "running_pins", return_value={"myapp:1.2": ImagePinTests.NEW}):
+            return super().call(*args, **kw)
+
+    def pins(self):
+        return docker.pins(Config.load(self.conf))
+
+    def test_adding_an_exact_image_pins_the_build(self):
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertIn("pin      misnumeritos:v1.1.40 = " + ImagePinTests.OLD, out)
+        self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.OLD]})
+
+    def test_a_pattern_cannot_be_pinned_and_says_so(self):
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.*", "--yes")
+        self.assertEqual((rc, self.pins()), (0, {}))
+        self.assertIn("cannot be pinned", out)
+
+    def test_an_image_that_is_not_here_is_added_unpinned_and_says_so(self):
+        self.ids.clear()
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--yes")
+        self.assertEqual((rc, self.pins()), (0, {}))
+        self.assertIn("not on this machine", out)
+
+    def test_no_pin_trusts_the_tag_only(self):
+        self.call("add", "image", "misnumeritos:v1.1.40", "--no-pin", "--yes")
+        self.assertEqual(self.pins(), {})
+        self.assertIn("misnumeritos", docker.image_rules(Config.load(self.conf)))
+
+    def test_adding_again_after_a_rebuild_shows_the_old_build(self):
+        self.call("add", "image", "misnumeritos:v1.1.40", "--yes")
+        self.ids["misnumeritos:v1.1.40"] = ImagePinTests.NEW
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--yes")
+        self.assertIn("(was %s)" % ImagePinTests.OLD, out)
+        self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.NEW]})
+
+    def test_approve_pins_what_runs_now(self):
+        self.call("approve", "images", "--yes")
+        self.assertEqual(self.pins(), {"myapp:1.2": [ImagePinTests.NEW]})
+
+    def test_diff_reports_a_changed_build_and_approve_does_not_accept_it(self):
+        self.call("add", "image", "misnumeritos:v1.1.40", "--yes")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(trust, "running_images", return_value=["misnumeritos:v1.1.40"]), \
+                mock.patch.object(trust, "running_pins", return_value={"misnumeritos:v1.1.40": ImagePinTests.NEW}), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = trust.main(["diff", "images", "--config", self.conf])
+            approve = trust.main(["approve", "images", "--yes", "--config", self.conf], ask=lambda _: "y")
+        self.assertEqual(rc, 1)
+        self.assertIn("is a different build than approved (approved %s, now %s)" % (ImagePinTests.OLD, ImagePinTests.NEW), out.getvalue())
+        self.assertEqual(approve, 0)
+        self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.OLD]})  # a changed build is never accepted silently
+
+    def test_the_id_from_ci_must_match_the_image_here(self):
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.OLD, "--yes")
+        self.assertEqual((rc, self.pins()), (0, {"misnumeritos:v1.1.40": [ImagePinTests.OLD]}))
+        rc, _, err = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn(ImagePinTests.OLD, err)
+        self.assertIn(ImagePinTests.NEW, err)
+        self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.OLD]})  # nothing changed
+
+    def test_a_refused_id_trusts_nothing_at_all(self):
+        rc, _, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, "--yes")
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_the_id_can_be_given_before_the_image_is_pulled(self):
+        self.ids.clear()
+        rc, out, _ = self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW.removeprefix("sha256:").upper(), "--yes")
+        self.assertEqual((rc, self.pins()), (0, {"misnumeritos:v1.1.40": [ImagePinTests.NEW]}))
+        self.assertIn("not on this machine yet", out)
+
+    def test_a_malformed_id_or_a_wrong_use_is_refused(self):
+        for extra in (["--id", "sha256:abc"], ["--id", ImagePinTests.OLD, "--no-pin"]):
+            self.assertEqual(self.call("add", "image", "misnumeritos:v1.1.40", *extra, "--yes")[0], 2)
+        self.assertEqual(self.call("add", "port", "tcp/80", "--id", ImagePinTests.OLD, "--yes")[0], 2)

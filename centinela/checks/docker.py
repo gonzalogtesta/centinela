@@ -8,8 +8,8 @@ import fnmatch
 import re
 import shutil
 
-from ..core import CRIT, Finding
-from ._docker import PS_FORMAT, Container, Unreachable, list_containers, parse_ps, parse_tag, q  # noqa: F401
+from ..core import CRIT, WARN, Finding
+from ._docker import PS_FORMAT, Container, Unreachable, image_ids, list_containers, parse_ps, parse_tag, q  # noqa: F401
 
 NAME = "docker"
 DESC = "containers down/unhealthy, or running an image you did not trust"
@@ -132,10 +132,59 @@ def check_trusted(ctx, containers):
     return findings
 
 
+def image_key(image):
+    """'Docker.io/library/Redis:7.4@sha256:..' -> 'redis:7.4': the spelling pins are compared in."""
+    repo, tag = split_image(image)
+    return "%s:%s" % (repo, tag)
+
+def pins(cfg):
+    """[docker.pins] -> {'repo:tag': [image ids]}. A tag is only a label, so this is what makes a rule mean one build."""
+    out = {}
+    for key, value in cfg.table("docker", "pins").items():
+        out[image_key(str(key))] = [str(v) for v in value] if isinstance(value, list) else [str(value)]
+    return out
+
+def same_image_id(a, b):
+    """Ids compare with or without 'sha256:', and a pin may be a prefix of at least 12 characters."""
+    a, b = a.lower().removeprefix("sha256:"), b.lower().removeprefix("sha256:")
+    return min(len(a), len(b)) >= 12 and (a.startswith(b) or b.startswith(a))
+
+def check_pins(ctx, containers):
+    """Running containers whose image carries an approved tag but is not the build you approved.
+
+    The tag may be allowed by a rule and still point at other content: someone rebuilt or retagged it.
+    Only images listed in [docker.pins] are compared; applies to every container, like the trusted list."""
+    pinned = pins(ctx.cfg)
+    if not pinned:
+        return []
+    running = [c for c in containers if c.state in ("running", "restarting") and not IMAGE_ID.match(c.image)
+               and image_key(c.image) in pinned]
+    if not running:
+        return []
+    ids = image_ids(ctx, running)
+    findings = []
+    for c in running:
+        got = ids.get(c.name)
+        short = lambda i: i.removeprefix("sha256:")[:12]
+        if not got:  # not being able to look must not read as "unchanged"
+            findings.append(Finding(NAME, "unverified-" + c.name, WARN,
+                                    "cannot read which build of %s runs in %s, so its pin is not being checked" % (c.image, c.name),
+                                    "docker inspect " + q(c.name)))
+            continue
+        if any(same_image_id(got, p) for p in pinned[image_key(c.image)]):
+            continue
+        findings.append(Finding(
+            NAME, "changed-%s-%s" % (c.image, short(got)), CRIT,
+            "image %s in %s is not the build you approved (running %s, approved %s): "
+            "it was rebuilt or retagged since" % (c.image, c.name, short(got), ", ".join(short(p) for p in pinned[image_key(c.image)])),
+            "docker image inspect " + q(c.image)))
+    return findings
+
+
 def run(ctx):
     try:
         containers = list_containers(ctx, NAME)
     except Unreachable:
         return [Finding(NAME, "daemon", CRIT, "docker daemon is not reachable",
                         "systemctl status docker --no-pager")]
-    return check_containers(ctx, containers) + check_trusted(ctx, containers)
+    return check_containers(ctx, containers) + check_trusted(ctx, containers) + check_pins(ctx, containers)

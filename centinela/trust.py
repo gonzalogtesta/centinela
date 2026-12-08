@@ -19,12 +19,14 @@ import argparse
 import fnmatch
 import os
 import sys
+import re
 import tomllib
 
 from .checks import _docker, docker, ports, services
 from .core import Blocked, Config, Ctx, Skip
 
 DROPIN = "30-trusted.toml"
+IMAGE_ID = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
 KINDS = ("images", "services", "ports")
 RUNNING = ("running", "restarting")
 HEADER = ("# Written by `centinela trust`. It rewrites this file whenever you approve or add something;\n"
@@ -52,6 +54,40 @@ def new_images(ctx, found):
     patterns = ctx.cfg.list("docker", "trusted_images") + ctx.cfg.list("docker", "ignore_images")
     return [i for i in found if docker.matching_rule(i, rules) is None
             and not any(fnmatch.fnmatchcase(f, p) for f in docker.image_forms(i) for p in patterns)]
+
+
+def local_image_id(ctx, ref):
+    """The id of the image a tag points at on this machine, or None (not pulled, or no access)."""
+    try:
+        rc, out, _ = ctx.run(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30)
+    except (Blocked, Skip):
+        return None
+    return out.strip() if rc == 0 and out.strip().startswith("sha256:") else None
+
+
+def running_pins(ctx):
+    """{'repo:tag': image id} of what runs now. A tag whose containers run different builds is left out."""
+    try:
+        containers = [c for c in _docker.list_containers(ctx, "trust")
+                      if c.state in RUNNING and not c.image.startswith("sha256:")]
+        ids = _docker.image_ids(ctx, containers)
+    except (_docker.Unreachable, Blocked, Skip):
+        return {}
+    seen = {}
+    for c in containers:
+        if c.name in ids:
+            seen.setdefault(docker.image_key(c.image), set()).add(ids[c.name])
+    return {key: next(iter(found)) for key, found in seen.items() if len(found) == 1}
+
+
+def changed_pins(ctx):
+    """[(tag, approved ids, running id)]: approved tags that now run a different build."""
+    pinned = docker.pins(ctx.cfg)
+    if not pinned:
+        return []
+    now = running_pins(ctx)
+    return [(key, pinned[key], now[key]) for key in sorted(now)
+            if key in pinned and not any(docker.same_image_id(now[key], p) for p in pinned[key])]
 
 
 def running_services(ctx):
@@ -138,6 +174,10 @@ def merged(ctx, data, additions, monitor=False):
                 rules.append(rule)
             mine[repo] = rules[0] if len(rules) == 1 else list(rules)
         data.setdefault("docker", {})["images"] = mine
+    if additions.get("pins"):
+        mine = dict(data.get("docker", {}).get("pins", {}))
+        mine.update(additions["pins"])
+        data.setdefault("docker", {})["pins"] = mine
     for kind, section, key in (("services", "services", "watch" if monitor else "known"),
                                ("ports", "ports", "expected" if monitor else "known")):
         if additions.get(kind):
@@ -155,6 +195,11 @@ def describe(ctx, additions):
     lines = []
     for repo, rule in additions.get("images", []):
         lines.append("  image    %s:%s" % (repo, rule))
+    old = docker.pins(ctx.cfg)
+    for key, image_id in sorted(additions.get("pins", {}).items()):
+        was = old.get(key)
+        lines.append("  pin      %s = %s%s" % (key, image_id, " (was %s)" % ", ".join(was) if was and
+                                              not any(docker.same_image_id(image_id, w) for w in was) else ""))
     lines += ["  service  %s" % s for s in additions.get("services", [])]
     lines += ["  port     %s" % p for p in additions.get("ports", [])]
     return "\n".join(lines)
@@ -165,6 +210,8 @@ def notes(ctx, additions):
     if additions.get("images") and not cfg.bool("docker", "freeze_images", bool(
             cfg.list("docker", "trusted_images") or docker.image_rules(cfg))):
         out.append("docker freeze is off: unlisted images are not reported, so this only adds update checks")
+    for text in additions.get("unpinned", []):
+        out.append(text)
     if additions.get("services") and not cfg.bool("services", "freeze", False):
         out.append("services freeze is off: new services are not reported either way")
     if additions.get("ports") and not cfg.bool("ports", "freeze", False):
@@ -216,10 +263,14 @@ def main(argv, ask=input, say=print):
     a.add_argument("kinds", nargs="*", metavar="kind", help="images, services, ports (default: all)")
     a.add_argument("--monitor", action="store_true",
                    help="services: must stay running (watch); ports: must keep listening (expected). Default: allowed only")
+    a.add_argument("--no-pin", action="store_true", help="images: trust the tag only, without recording the build it points at")
     ad = sub.add_parser("add", parents=[common], help="add one item by hand")
     ad.add_argument("kind", choices=("image", "service", "port"))
     ad.add_argument("item", nargs="+")
     ad.add_argument("--monitor", action="store_true", help="a service must stay running; a port must keep listening")
+    ad.add_argument("--no-pin", action="store_true", help="images: trust the tag only, without recording the build it points at")
+    ad.add_argument("--id", metavar="SHA256", help="image: the full id you expect (from your CI or registry). It is checked against "
+                                                    "this machine's image and refused if different; if the image is not here yet it is pinned as given")
     args = ap.parse_args(argv)
     kinds = tuple(args.kinds) if getattr(args, "kinds", None) else KINDS
     if any(k not in KINDS for k in kinds):
@@ -233,7 +284,15 @@ def main(argv, ask=input, say=print):
     target = args.output or os.path.join(os.path.dirname(os.path.abspath(args.config)), "centinela.d", DROPIN)
 
     if args.action == "add":
-        additions = {"images": [], "services": [], "ports": []}
+        expected = None
+        if args.id:
+            found = IMAGE_ID.match(args.id.lower())
+            if args.kind != "image" or len(args.item) != 1 or args.no_pin or not found:
+                print("centinela: --id goes with exactly one image and the full 64-character id (sha256:...), "
+                      "and not with --no-pin", file=sys.stderr)
+                return 2
+            expected = "sha256:" + found.group(1)
+        additions = {"images": [], "services": [], "ports": [], "pins": {}, "unpinned": []}
         for text in args.item:
             try:
                 value = parse_item(args.kind, text)
@@ -241,6 +300,25 @@ def main(argv, ask=input, say=print):
                 print("centinela: %r: %s" % (text, exc), file=sys.stderr)
                 return 2
             additions[args.kind + "s"].append(value)
+            if args.kind == "image" and not args.no_pin:
+                repo, rule = value
+                if docker.is_exact(rule):
+                    local = local_image_id(ctx, text.split("@", 1)[0])
+                    if expected and local and local != expected:
+                        print("centinela: %s:%s on this machine is %s, not the %s you gave; nothing was trusted. "
+                              "Pull the right image or check your CI output." % (repo, rule, local, expected), file=sys.stderr)
+                        return 2
+                    image_id = expected or local
+                    if image_id:
+                        additions["pins"]["%s:%s" % (repo, rule)] = image_id
+                    if expected and not local:
+                        additions["unpinned"].append("%s:%s is not on this machine yet: pinned to the id you gave, "
+                                                     "so a different image will be reported" % (repo, rule))
+                    elif not image_id:
+                        additions["unpinned"].append("%s:%s is not pinned: the image is not on this machine (pull it first, "
+                                                     "or give its id with --id)" % (repo, rule))
+                else:
+                    additions["unpinned"].append("%s:%s is a pattern, so it cannot be pinned to one build" % (repo, rule))
         monitor = args.monitor
         if monitor and args.kind == "image":
             print("centinela: --monitor does not apply to images (they are always checked for updates)", file=sys.stderr)
@@ -253,12 +331,27 @@ def main(argv, ask=input, say=print):
             for kind in kinds:
                 for item in new.get(kind, []):
                     say("+ %-9s %s" % (kind[:-1], item))
+            changed = changed_pins(ctx) if "images" in kinds else []
+            for key, approved, running in changed:
+                say("~ image     %s is a different build than approved (approved %s, now %s)" % (
+                    key, ", ".join(approved), running))
+            if changed:
+                return 1
             if not any(new.values()):
                 say("Everything running is covered by your lists." if not blind else "Nothing new in what could be read.")
                 return 0 if not blind else 2
             return 1
         additions = {"images": [image_rule(i) for i in new.get("images", [])],
-                     "services": new.get("services", []), "ports": new.get("ports", [])}
+                     "services": new.get("services", []), "ports": new.get("ports", []), "pins": {}, "unpinned": []}
+        if additions["images"] and not args.no_pin:
+            now = running_pins(ctx)
+            for image in new["images"]:
+                key = docker.image_key(image)
+                if key in now:
+                    additions["pins"][key] = now[key]
+                else:
+                    additions["unpinned"].append("%s is not pinned: its containers run different builds, or the build could "
+                                                 "not be read" % key)
         monitor = args.monitor
         if not any(additions.values()):
             say("Nothing to add: everything running is covered by your lists." if not blind else "Nothing new in what could be read.")

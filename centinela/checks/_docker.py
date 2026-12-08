@@ -22,7 +22,7 @@ HUB_HOSTS = (None, "docker.io", "index.docker.io", "registry-1.docker.io")
 
 Ref = namedtuple("Ref", "registry repo tag")
 
-Container = namedtuple("Container", "name image state status workdir service")
+Container = namedtuple("Container", "name image state status workdir service image_id", defaults=("",))
 
 q = shlex.quote
 
@@ -109,7 +109,7 @@ def container_from_config(conf, alive=None):
         state, status = "exited", "Exited (%s) at %s" % (st.get("ExitCode", "?"), st.get("FinishedAt", "?"))
     return Container(name, str(cfg.get("Image", "")), state, status,
                      str(labels.get("com.docker.compose.project.working_dir", "")),
-                     str(labels.get("com.docker.compose.service", "")))
+                     str(labels.get("com.docker.compose.service", "")), str(conf.get("Image", "")))
 
 def read_containers(root, alive=None):
     """Containers from /var/lib/docker/containers/*/config.v2.json: no socket needed, only read access.
@@ -128,6 +128,20 @@ def read_containers(root, alive=None):
         except (OSError, ValueError, AttributeError, TypeError):
             continue
     return containers
+
+
+def image_ids(ctx, containers):
+    """{container name: the id of the image it was created from}. Docker's own files already say it; for the rest
+    `docker inspect` does (read-only). A container whose id cannot be read is left out."""
+    ids = {c.name: c.image_id for c in containers if c.image_id}
+    missing = [c.name for c in containers if c.name not in ids]
+    if missing:
+        rc, out, _ = ctx.run(["docker", "inspect", "--format", "{{.Name}}\t{{.Image}}"] + missing, timeout=30)
+        for line in out.splitlines():
+            name, _, image_id = line.partition("\t")
+            if image_id.strip():
+                ids[name.lstrip("/")] = image_id.strip()
+    return ids
 
 
 class Unreachable(Exception):
