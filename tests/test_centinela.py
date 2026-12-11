@@ -2911,10 +2911,21 @@ class ImagePinTests(unittest.TestCase):
         self.assertIn("a1a1a1a1a1a1", fs[0].text)
         self.assertNotEqual(fs[0].id, self.check(self.OLD, "sha256:" + "c3" * 32)[0].id)  # another change alerts again
 
-    def test_a_pin_may_be_a_prefix_and_may_omit_sha256(self):
-        self.assertEqual(self.check("a1a1a1a1a1a1", self.OLD), [])
+    def test_only_a_full_id_is_a_pin_and_it_may_omit_sha256_or_use_capitals(self):
         self.assertEqual(self.check(self.OLD.removeprefix("sha256:"), self.OLD), [])
-        self.assertEqual(self.check("a1a1", self.NEW)[0].level, CRIT)  # too short to count as a match
+        self.assertEqual(self.check(self.OLD.upper(), self.OLD), [])
+
+    def test_a_prefix_is_never_accepted_and_is_reported(self):
+        for short in ("a1a1a1a1a1a1", self.OLD[:-1], self.OLD + "0"):
+            fs = self.check(short, self.OLD)  # even when the running id starts with it
+            self.assertEqual([f.id for f in fs], ["bad-pin-misnumeritos:v1.1.40"], short)
+            self.assertEqual(fs[0].level, CRIT)
+            self.assertIn("not a full image id", fs[0].text)
+            self.assertIn("--id", fs[0].cmd)
+
+    def test_a_bad_pin_does_not_hide_a_good_one(self):
+        fs = self.check([self.OLD, "abc"], self.NEW)
+        self.assertEqual(sorted(f.id.split("-")[0] for f in fs), ["bad", "changed"])
 
     def test_the_tag_is_compared_in_any_spelling_and_other_images_are_left_alone(self):
         self.assertEqual(self.check(self.OLD, self.NEW, image="docker.io/library/Misnumeritos:v1.1.40")[0].level, CRIT)
@@ -2929,13 +2940,36 @@ class ImagePinTests(unittest.TestCase):
 
     def test_not_being_able_to_look_is_said_not_assumed_fine(self):
         fs = self.check(self.OLD, self.OLD, inspect=False)
-        self.assertEqual((fs[0].level, fs[0].id), (WARN, "unverified-app"))
+        self.assertEqual((fs[0].level, fs[0].id), (CRIT, "unverified-app"))  # a pin that cannot be checked is not "fine"
 
     def test_docker_files_carry_the_image_id(self):
         conf = {"ID": "x" * 64, "Name": "/app", "State": {"Running": False, "StartedAt": "0001-01-01"},
                 "Config": {"Image": "misnumeritos:v1.1.40"}, "Image": self.OLD}
         self.assertEqual(_docker.container_from_config(conf).image_id, self.OLD)
         self.assertEqual(_docker.image_ids(FakeCtx(), [_docker.container_from_config(conf)]), {"app": self.OLD})
+
+    def unpinned(self, conf, image="misnumeritos:v1.1.40", state="running"):
+        c = _docker.Container("app", image, state, "Up", "", "")
+        return docker.check_pins(FakeCtx(conf, cmds={"docker inspect": (0, "/app\t%s\n" % self.OLD)}), [c])
+
+    def test_a_trusted_image_without_a_pin_is_a_warning(self):
+        fs = self.unpinned('[docker.images]\nmisnumeritos = "v1.1.40"\n')
+        self.assertEqual([(f.id, f.level) for f in fs], [("unpinned-misnumeritos:v1.1.40", WARN)])
+        self.assertIn("trust add image", fs[0].cmd)
+        self.assertEqual([f.id for f in self.unpinned('[docker]\ntrusted_images = ["misnumeritos:*"]\n')],
+                         ["unpinned-misnumeritos:v1.1.40"])
+
+    def test_the_unpinned_warning_skips_pinned_ignored_and_untrusted_images(self):
+        pinned = '[docker.images]\nmisnumeritos = "v1.1.40"\n[docker.pins]\n"misnumeritos:v1.1.40" = "%s"\n' % self.OLD
+        self.assertEqual(self.unpinned(pinned), [])
+        self.assertEqual(self.unpinned('[docker]\nignore_images = ["misnumeritos:*"]\n'), [])  # you do not care about it
+        self.assertEqual(self.unpinned('[docker.images]\nredis = "7.4"\n'), [])                  # a different image
+        self.assertEqual(self.unpinned('[docker.images]\nmisnumeritos = "v1.1.40"\n', state="exited"), [])
+        self.assertEqual(self.unpinned('[docker]\nwarn_unpinned = false\n[docker.images]\nmisnumeritos = "v1.1.40"\n'), [])
+
+    def test_a_bad_pin_is_not_also_reported_as_unpinned(self):
+        fs = self.unpinned('[docker.images]\nmisnumeritos = "v1.1.40"\n[docker.pins]\n"misnumeritos:v1.1.40" = "a1a1"\n')
+        self.assertEqual([f.id for f in fs], ["bad-pin-misnumeritos:v1.1.40"])
 
     def test_no_pins_means_no_extra_command(self):
         ctx = FakeCtx("")
@@ -3050,6 +3084,17 @@ class TrustPinTests(TrustTests):
         self.assertFalse(os.path.exists(self.target))
         self.call("add", "image", "misnumeritos:v1.1.40", "--id", ImagePinTests.NEW, answer="y")
         self.assertEqual(self.pins(), {"misnumeritos:v1.1.40": [ImagePinTests.NEW]})
+
+    def test_diff_lists_trusted_images_that_are_not_pinned(self):
+        self.call("add", "image", "misnumeritos:v1.1.40", "--no-pin", "--yes")
+        out = io.StringIO()
+        c = _docker.Container("app", "misnumeritos:v1.1.40", "running", "Up", "", "")
+        with mock.patch.object(trust, "running_images", return_value=["misnumeritos:v1.1.40"]), \
+                mock.patch.object(trust, "running_pins", return_value={}), \
+                mock.patch.object(trust._docker, "list_containers", return_value=[c]), redirect_stdout(out):
+            rc = trust.main(["diff", "images", "--config", self.conf])
+        self.assertIn("? image     misnumeritos:v1.1.40 is trusted by name only", out.getvalue())
+        self.assertEqual(rc, 0)  # advice, not a change: the exit status is still about what is new or changed
 
     def test_a_shortened_id_is_refused_with_the_reason(self):
         rc, _, err = self.call("add", "image", "misnumeritos:v1.1.40", "--id", "a12bc3", "--yes")

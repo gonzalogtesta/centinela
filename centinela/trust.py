@@ -96,6 +96,15 @@ def running_pins(ctx):
     return {key: next(iter(found)) for key, found in seen.items() if len(found) == 1}
 
 
+def unpinned_running(ctx):
+    """Running tags your lists trust by name only (allowed by a rule, no pin)."""
+    try:
+        containers = _docker.list_containers(ctx, "trust")
+    except (_docker.Unreachable, Blocked, Skip):
+        return []
+    return docker.unpinned_keys(ctx.cfg, containers)
+
+
 def changed_pins(ctx):
     """[(tag, approved ids, running id)]: approved tags that now run a different build."""
     pinned = docker.pins(ctx.cfg)
@@ -366,6 +375,8 @@ def main(argv, ask=input, say=print):
             for key, approved, running in changed:
                 say("~ image     %s is a different build than approved (approved %s, now %s)" % (
                     key, ", ".join(approved), running))
+            for key in (unpinned_running(ctx) if "images" in kinds else []):
+                say("? image     %s is trusted by name only, not pinned to a build; pin it: sudo centinela trust add image %s" % (key, key))
             if changed:
                 return 1
             if not any(new.values()):
