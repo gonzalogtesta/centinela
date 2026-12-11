@@ -510,7 +510,7 @@ sha256sum -c --ignore-missing SHA256SUMS     # on macOS: shasum -a 256 -c SHA256
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt install ./centinela_1.1.3_all.deb
+sudo apt install ./centinela_1.1.4_all.deb
 ```
 
 It installs `/usr/bin/centinela`, the systemd service and timers (not enabled automatically, because without Telegram secrets every run would fail), `/etc/centinela/centinela.toml` (a conffile: upgrades keep your edits), and the directories `/etc/centinela/centinela.d/` (drop-in config; the wizard writes `10-wizard.toml` here) and `/etc/centinela/checks.d/` (your own checks). Then follow the Quick start from the secrets step and run `sudo systemctl enable --now centinela-daily.timer centinela-weekly.timer`.
@@ -790,6 +790,25 @@ sudo centinela trust add port tcp/443 --monitor    # must keep listening, not on
 
 It always shows what it will write and asks first (`--yes` skips the question, `--dry-run` only shows). Everything goes into one file of its own, `centinela.d/30-trusted.toml`; the wizard's `10-wizard.toml` and your own files are never touched, and the later file wins. Approved images become rules like the wizard's (`redis:7.4` becomes `redis = "7.*"`), services and ports are added as allowed (`known`) unless you pass `--monitor`. If a freeze is off for that kind, it says so, because nothing would be reported either way. Re-running `centinela setup` afterwards still works, and still reads these lists as its starting point.
 
+### Pinning an image to one build
+
+A tag is only a label: anyone who can rebuild or retag an image can make `misnumeritos:v1.1.40` point at different content, and a rule that trusts the name would still accept it. `[docker.pins]` ties a tag to the image id (the content hash, `sha256:...`) you approved:
+
+```toml
+[docker.pins]
+"misnumeritos:v1.1.40" = "sha256:9c1f..."      # the full 64 hexadecimal characters; a list allows several builds
+```
+
+If a container runs that tag with a different id, the `docker` check reports it as **critical**: "image ... is not the build you approved". Only the tags you list are compared, and it works for images you build yourself as well as for pulled ones. A pin must be the full id: a prefix is never accepted, because an image could be made to start with it. A pin that is not a full id is itself reported as critical, so a typo cannot quietly switch the protection off.
+
+`centinela trust` records the pin for you. `trust add image NAME:TAG` pins the image as it is on this machine (pull it first), and `trust approve` pins what runs now. The confirmation shows the full id, never a shortened one. A pattern such as `v1.*` cannot be pinned, and `--no-pin` trusts the tag only.
+
+The setup wizard does the same: after you choose the trusted images it lists the full id of each running build and asks before pinning them (`--yes` accepts). It never replaces a pin you already have; it tells you to use `trust add image` for that.
+
+Centinela cannot tell whether the id on the machine is the one you meant to ship: that is for you to confirm. If you build in CI, give it the id the build printed: `sudo centinela trust add image NAME:TAG --id sha256:...`. The id must be the full 64 characters. Centinela checks the id against this machine. If the image here has another id, nothing is trusted and both ids are shown. If the image is not here yet but the id belongs to a different image, it is refused and that image is named. If no image with that id exists here at all, it cannot be checked: with `--yes` it refuses, and otherwise it warns and writes only after an explicit `y` (Enter means no), because a mistyped id would later report the right image as changed. A prefix such as `a12bc3` is refused: give the full id. `trust diff` marks a changed build with `~`, and `approve` never accepts it silently. After an intended rebuild under the same tag, run `sudo centinela trust add image NAME:TAG` again: it shows the old and the new id before it asks. If the build of a pinned image cannot be read (no Docker access), that is **critical** too: a pin that cannot be checked is not a pin that holds.
+
+Images your lists trust by name only (a `[docker.images]` rule or `trusted_images`, with no pin) get a warning each, and `trust diff` lists them with `?`, so the gap stays visible; a pin closes it. Set `[docker] warn_unpinned = false` only if you accept trusting a name. It covers the image, not what happens inside a running container.
+
 Limits worth knowing: these are snapshots taken when Centinela runs, so a container that starts and stops between two runs is not seen. An image shown as a bare id (its tag was moved or removed) never matches a name pattern, on purpose. The check looks at *which* image runs, not what the container can do (privileged mode, a mounted Docker socket); the `docker inspect` command in the message is the first step for that.
 
 ## Configuration reference
@@ -829,6 +848,8 @@ Configuration is TOML. Every setting is optional. Files are read in this order a
 | `nginx` | `binary` | `nginx` | Binary to ask for its version |
 | | `advisories_url`, `downloads_url` | nginx.org pages | Where advisories and latest releases are read |
 | `docker.images` | `<image> = "tag rule"` (or a list) | unset | Which tags of each image may run: exact = fixed, `*`/`?` = a range; with freeze, anything else running is critical |
+| `docker.pins` | `"<image:tag>" = "sha256:..."` (or a list) | unset | Ties a tag to the image id you approved; the full 64-character id only; a container running that tag with another id is critical (see Pinning an image to one build) |
+| | `warn_unpinned` | `true` | Warn about trusted images that have no pin |
 | `docker` | `trusted_images` | unset | Allowed full-image globs (the table above is the friendlier form) |
 | | `freeze_images` | `true` once `docker.images` or `trusted_images` is set | Report running containers allowed by no rule and not in `ignore_images` |
 | | `ignore_images` | `[]` | Allowed but not monitored (also skips the update check) |
