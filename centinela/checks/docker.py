@@ -8,8 +8,8 @@ import fnmatch
 import re
 import shutil
 
-from ..core import CRIT, Finding
-from ._docker import PS_FORMAT, Container, Unreachable, list_containers, parse_ps, parse_tag, q  # noqa: F401
+from ..core import CRIT, WARN, Finding
+from ._docker import PS_FORMAT, Container, Unreachable, image_ids, list_containers, parse_ps, parse_tag, q  # noqa: F401
 
 NAME = "docker"
 DESC = "containers down/unhealthy, or running an image you did not trust"
@@ -132,10 +132,100 @@ def check_trusted(ctx, containers):
     return findings
 
 
+def image_key(image):
+    """'Docker.io/library/Redis:7.4@sha256:..' -> 'redis:7.4': the spelling pins are compared in."""
+    repo, tag = split_image(image)
+    return "%s:%s" % (repo, tag)
+
+FULL_ID = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
+
+def normalize_id(value):
+    """'SHA256:ABC..' -> 'sha256:abc..' when it is a full 64-character image id, else None."""
+    found = FULL_ID.match(str(value).strip().lower())
+    return "sha256:" + found.group(1) if found else None
+
+def pin_table(cfg):
+    """([docker.pins] -> ({'repo:tag': [full image ids]}, {'repo:tag': [values that are not one]}).
+
+    A tag is only a label: a pin is what makes a rule mean one build. Only a full 64-character id counts: a prefix
+    could be matched by an image made to start with it, so it is never accepted, and it is reported, not ignored."""
+    good, bad = {}, {}
+    for key, value in cfg.table("docker", "pins").items():
+        name = image_key(str(key))
+        for item in (value if isinstance(value, list) else [value]):
+            full = normalize_id(item)
+            (good if full else bad).setdefault(name, []).append(full or str(item))
+    return good, bad
+
+def pins(cfg):
+    return pin_table(cfg)[0]
+
+def same_image_id(a, b):
+    """The same full image id, with or without 'sha256:' and in any case. Never a prefix."""
+    return normalize_id(a) is not None and normalize_id(a) == normalize_id(b)
+
+def unpinned_keys(cfg, containers):
+    """Tags running here that your lists trust by name only: allowed by a rule or by trusted_images, with no pin."""
+    if not cfg.bool("docker", "warn_unpinned", True):
+        return []
+    good, bad = pin_table(cfg)
+    rules, trusted = image_rules(cfg), cfg.list("docker", "trusted_images")
+    out = set()
+    for c in containers:
+        key = image_key(c.image)
+        if c.state not in ("running", "restarting") or IMAGE_ID.match(c.image) or key in good or key in bad:
+            continue
+        if matching_rule(c.image, rules) is not None or any(
+                fnmatch.fnmatchcase(form, p) for form in image_forms(c.image) for p in trusted):
+            out.add(key)
+    return sorted(out)
+
+def check_pins(ctx, containers):
+    """Running containers whose image carries an approved tag but is not the build you approved.
+
+    The tag may be allowed by a rule and still point at other content: someone rebuilt or retagged it.
+    Only images listed in [docker.pins] are compared; applies to every container, like the trusted list.
+    Also says so, loudly, when a pin is not a full id, when a pinned build cannot be read, and (a warning)
+    when a trusted image has no pin at all."""
+    cfg = ctx.cfg
+    pinned, bad = pin_table(cfg)
+    findings = []
+    for key, values in sorted(bad.items()):
+        findings.append(Finding(
+            NAME, "bad-pin-" + key, CRIT,
+            "the pin for %s is not a full image id (%s): it is not being checked. A pin is the 64 hexadecimal characters of "
+            "`sha256:...`; a prefix is refused" % (key, ", ".join(values)),
+            "sudo centinela trust add image %s --id sha256:<the full id>" % q(key)))
+    running = [c for c in containers if c.state in ("running", "restarting") and not IMAGE_ID.match(c.image)
+               and image_key(c.image) in pinned]
+    ids = image_ids(ctx, running) if running else {}
+    short = lambda i: i.removeprefix("sha256:")[:12]
+    for c in running:
+        got = ids.get(c.name)
+        if not got:  # not being able to look must never read as "unchanged"
+            findings.append(Finding(NAME, "unverified-" + c.name, CRIT,
+                                    "cannot read which build of %s runs in %s, so its pin is not being checked" % (c.image, c.name),
+                                    "docker inspect " + q(c.name)))
+            continue
+        if any(same_image_id(got, p) for p in pinned[image_key(c.image)]):
+            continue
+        findings.append(Finding(
+            NAME, "changed-%s-%s" % (c.image, short(got)), CRIT,
+            "image %s in %s is not the build you approved (running %s, approved %s): "
+            "it was rebuilt or retagged since" % (c.image, c.name, short(got), ", ".join(short(p) for p in pinned[image_key(c.image)])),
+            "docker image inspect " + q(c.image)))
+    for key in unpinned_keys(cfg, containers):
+        findings.append(Finding(
+            NAME, "unpinned-" + key, WARN,
+            "image %s is trusted by name only: a rebuilt or retagged image would run under it unnoticed" % key,
+            "sudo centinela trust add image %s" % q(key)))
+    return findings
+
+
 def run(ctx):
     try:
         containers = list_containers(ctx, NAME)
     except Unreachable:
         return [Finding(NAME, "daemon", CRIT, "docker daemon is not reachable",
                         "systemctl status docker --no-pager")]
-    return check_containers(ctx, containers) + check_trusted(ctx, containers)
+    return check_containers(ctx, containers) + check_trusted(ctx, containers) + check_pins(ctx, containers)

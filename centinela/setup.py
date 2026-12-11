@@ -25,7 +25,7 @@ import subprocess
 import sys
 import textwrap
 
-from . import identity, install, migrate, modules, notify, routing
+from . import identity, install, migrate, modules, notify, routing, trust
 from .checks import _docker, docker, ports, services
 from .core import Config, Ctx
 
@@ -324,9 +324,35 @@ class Wizard:
         if table:
             self.edit_rules(table, running)
         freeze = self.freeze_question("unexpected image", self.cfg.bool("docker", "freeze_images", True))
+        pins = self.pin_running(images, pattern, set(mon))
         self.out["docker"] = {"trusted_images": leftover, "ignore_images": sorted(set(ign) | set(carried)),
-                              "freeze_images": freeze,
+                              "freeze_images": freeze, "pins": pins,
                               "images": {r: (v[0] if len(v) == 1 else v) for r, v in sorted(table.items())}}
+
+    def pin_running(self, images, pattern, monitored):
+        """Tie each trusted image to the build running now: a tag is only a label, so without this a rebuilt or
+        retagged image runs under a trusted name unseen. Returns {'repo:tag': image id}."""
+        now, have = trust.running_pins(self.ctx), docker.pins(self.cfg)
+        pins = {}
+        for image in images:
+            key = docker.image_key(image)
+            if pattern(image) not in monitored or key not in now:
+                continue
+            if key in have:
+                if not any(docker.same_image_id(now[key], p) for p in have[key]):
+                    self.say("  %s is pinned to %s but %s runs now: left as it is. If the change is yours, run\n"
+                             "  `sudo centinela trust add image %s`" % (key, ", ".join(have[key]), now[key], key))
+                continue
+            pins[key] = now[key]
+        if not pins:
+            return {}
+        self.say("\nA tag is only a label: anyone who can rebuild or retag an image can run other content under a trusted\n"
+                 "name. Pinning ties each trusted image to the build running now (its image id), so a different build\n"
+                 "under the same tag is reported as CRITICAL. These are the builds running now:")
+        for key in sorted(pins):
+            self.say("  %-28s %s" % (key, pins[key]))
+        self.say("Check that they are the builds you meant to deploy: Centinela cannot tell.")
+        return pins if self.confirm("Pin the trusted images to these builds?", True) else {}
 
     def edit_rules(self, table, running):
         """Show the allowed tags per image and let the user change them: redis=7.4, myapp=1.*, redis=fixed."""
